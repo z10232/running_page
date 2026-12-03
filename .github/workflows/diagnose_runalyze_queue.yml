@@ -1,0 +1,63 @@
+name: Diagnose RUNALYZE Queue
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install httpx
+      - name: 读取四个失败队列与成功对照
+        env:
+          RUNALYZE_API_TOKEN: ${{ secrets.RUNALYZE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          """限定查询已保存的四个队列和一条成功对照，不上传活动。"""
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+          import httpx
+          
+          
+          def redact(message):
+              text = str(message or '')
+              text = re.sub(r'https?://\S+', '<URL>', text)
+              text = re.sub(r'\S+@\S+', '<EMAIL>', text)
+              text = re.sub(r'(?<!\w)(?:[A-Za-z]:)?(?:/[^\s]+)+', '<PATH>', text)
+              text = re.sub(r'\b\d{7,}\b', '<ID>', text)
+              return text[:1200]
+          
+          
+          def main():
+              state = json.loads(Path('activities/keep2runalyze.json').read_text())
+              queue_ids = [r['queue_id'] for r in state['pending'].values()]
+              assert set(queue_ids) == {13683051,13683057,13683059,13683061}
+              queue_ids.append(13134679)
+              with httpx.Client(timeout=45, headers={'token':os.environ['RUNALYZE_API_TOKEN']}) as client:
+                  for queue_id in queue_ids:
+                      response = client.get(f'https://runalyze.com/api/v1/activities/uploads/{queue_id}')
+                      print('队列HTTP:',queue_id,response.status_code)
+                      response.raise_for_status()
+                      payload = response.json()
+                      print('队列响应字段类型:', {key:type(value).__name__ for key,value in payload.items()})
+                      print('限定状态:',json.dumps({key:payload.get(key) for key in ('queue_id','activity_id','state','status')},ensure_ascii=False))
+                      print('处理提示:',redact(payload.get('message')))
+                      time.sleep(1)
+          
+          if __name__ == '__main__':
+              try:
+                  main()
+              except Exception as error:
+                  print('诊断未完成，异常类型:',type(error).__name__)
+                  raise SystemExit(1)
+          PY
