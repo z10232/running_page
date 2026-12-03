@@ -124,10 +124,10 @@ def test_unconfirmed_queue_is_saved_and_next_run_queries_without_uploading(
     runalyze.get_import_status.side_effect = lambda queue_id: {
         "queue_id": queue_id,
         "activity_id": None,
-        "status": "queued",
-        "state": None,
+        "status": "not proccessed yet",
+        "state": "unprocessed",
     }
-    assert sync.run_sync(object(), {}, runalyze, state_file) == 2
+    assert sync.run_sync(object(), {}, runalyze, state_file) == 0
     assert read_state(state_file) == {
         "accepted": {},
         "pending": {"1": receipt(101), "2": receipt(102)},
@@ -145,7 +145,7 @@ def test_unconfirmed_queue_is_saved_and_next_run_queries_without_uploading(
 
 
 @pytest.mark.parametrize("activity_id", [None, 0, -1, "123", True])
-def test_status_text_alone_never_claims_final_import(
+def test_unknown_status_without_a_valid_activity_id_remains_failure(
     sync, state_file, keep_runs, activity_id, capsys
 ):
     runalyze = client()
@@ -155,7 +155,8 @@ def test_status_text_alone_never_claims_final_import(
         "status": "success",
         "state": "finished",
     }
-    assert sync.run_sync(object(), {}, runalyze, state_file, sample_id="1") == 1
+    with pytest.raises(sync.RunalyzeError, match="队列状态"):
+        sync.run_sync(object(), {}, runalyze, state_file, sample_id="1")
     assert read_state(state_file)["accepted"] == {}
     assert read_state(state_file)["pending"] == {"1": receipt(101)}
     assert "已入库" not in capsys.readouterr().out
@@ -181,8 +182,9 @@ def test_polling_wait_is_shared_by_the_batch_instead_of_each_pending_record(
     runalyze.get_import_status.side_effect = lambda queue_id: {
         "queue_id": queue_id,
         "activity_id": None,
+        "state": "unprocessed",
     }
-    assert sync.run_sync(object(), {}, runalyze, state_file) == 2
+    assert sync.run_sync(object(), {}, runalyze, state_file) == 0
     assert runalyze.get_import_status.call_count == 12
     pauses = [call.args[0] for call in sync.time.sleep.call_args_list]
     assert pauses.count(5) == 5
@@ -192,7 +194,7 @@ def test_polling_wait_is_shared_by_the_batch_instead_of_each_pending_record(
 def test_later_poll_can_confirm_without_another_upload(sync, state_file, keep_runs):
     runalyze = client()
     runalyze.get_import_status.side_effect = [
-        {"queue_id": 101, "activity_id": None},
+        {"queue_id": 101, "activity_id": None, "state": "unprocessed"},
         {"queue_id": 101, "activity_id": 1101},
     ]
     assert sync.run_sync(object(), {}, runalyze, state_file, sample_id="1") == 0
@@ -445,3 +447,51 @@ def test_altitude_fetch_failure_is_retried_next_run_instead_of_uploading_without
     assert sync.run_sync(object(), {}, runalyze, state_file) == 1
     assert set(read_state(state_file)["accepted"]) == {"2"}
     assert "private-server-value" not in capsys.readouterr().out
+
+
+def test_delayed_import_is_warning_and_keeps_original_queue_without_reupload(
+    sync, state_file, keep_runs, monkeypatch, capsys
+):
+    pending = {str(i): receipt(100 + i) for i in range(1, 5)}
+    state_file.write_text(json.dumps({"accepted": {}, "pending": pending}))
+    monkeypatch.setattr(
+        sync,
+        "get_to_download_runs_ids",
+        lambda *_: [f"user_{i}_rn" for i in range(1, 5)],
+    )
+    runalyze = client()
+    runalyze.get_import_status.side_effect = lambda queue_id: {
+        "queue_id": queue_id,
+        "activity_id": None,
+        "state": "unprocessed",
+        "status": "not proccessed yet",
+    }
+
+    assert sync.run_sync(object(), {}, runalyze, state_file) == 0
+    assert read_state(state_file) == {"accepted": {}, "pending": pending}
+    runalyze.upload_fit.assert_not_called()
+    keep_runs.assert_not_called()
+    output = capsys.readouterr().out
+    assert "已确认入库 0 条" in output
+    assert "::warning::" in output and "4 条" in output and "不会重复上传" in output
+
+
+@pytest.mark.parametrize(
+    "state", [None, "error", "stored", "merged", "new-unknown-state"]
+)
+def test_unrecognized_or_failed_queue_does_not_become_a_successful_wait(
+    sync, state_file, keep_runs, state
+):
+    state_file.write_text(json.dumps({"accepted": {}, "pending": {"1": receipt(101)}}))
+    runalyze = client()
+    runalyze.get_import_status.side_effect = lambda queue_id: {
+        "queue_id": queue_id,
+        "activity_id": None,
+        "state": state,
+        "message": "private-server-value",
+    }
+    with pytest.raises(sync.RunalyzeError, match="队列状态") as error:
+        sync.run_sync(object(), {}, runalyze, state_file, sample_id="1")
+    assert "private-server-value" not in str(error.value)
+    assert read_state(state_file)["pending"] == {"1": receipt(101)}
+    runalyze.upload_fit.assert_not_called()

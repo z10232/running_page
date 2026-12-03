@@ -29,7 +29,7 @@ def run_sync(
     manifest_path: Path,
     sample_id: str | None = None,
 ) -> int:
-    """先恢复已有队列，再提交新活动，返回未确认入库的活动数。"""
+    """先恢复已有队列，再提交新活动；平台明确排队时保留回执并警告。"""
     manifest = _load_manifest(manifest_path)
     runs = get_to_download_runs_ids(keep_session, keep_headers, "running")
     candidates = _new_runs(runs, manifest["accepted"], sample_id)
@@ -56,11 +56,15 @@ def run_sync(
             waiting[keep_id] = index
 
     confirmed += _poll_pending(waiting, runalyze, manifest, manifest_path)
-    incomplete = failures + len(waiting)
     print(
         f"RUNALYZE 已确认入库 {confirmed} 条，仍在队列 {len(waiting)} 条，未提交 {failures} 条。"
     )
-    return incomplete
+    if waiting:
+        print(
+            f"::warning::RUNALYZE 已接收的 {len(waiting)} 条跑步仍待平台处理，"
+            "尚未确认入库；下次同步继续查询原队列，不会重复上传。"
+        )
+    return failures
 
 
 def _submit_import(
@@ -93,6 +97,12 @@ def _confirm_import(
         del manifest["pending"][keep_id]
         _save_manifest(manifest_path, manifest)
         print(f"第 {index} 条活动已确认入库。")
+    elif activity_id is not None or status.get("state") != "unprocessed":
+        # 只把实测的明确待处理状态视为排队，其他响应不能悄悄报成功。
+        raise RunalyzeError(
+            f"RUNALYZE 队列状态异常或未识别（队列 {receipt['queue_id']}），"
+            "尚未确认入库；已保留回执，请核对平台导入结果。"
+        )
     time.sleep(REQUEST_INTERVAL_SECONDS)
     return confirmed
 
